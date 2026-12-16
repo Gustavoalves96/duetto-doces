@@ -14,12 +14,13 @@ class Receita extends Model
 
     protected $table = 'receitas';
 
-    protected $fillable = ['produto_id', 'nome', 'rendimento', 'observacoes', 'ativa'];
+    protected $fillable = ['produto_id', 'nome', 'rendimento', 'peso_unidade', 'observacoes', 'ativa'];
 
     protected function casts(): array
     {
         return [
             'rendimento' => 'decimal:3',
+            'peso_unidade' => 'decimal:3',
             'ativa' => 'boolean',
         ];
     }
@@ -37,6 +38,11 @@ class Receita extends Model
     public function recheios(): HasMany
     {
         return $this->hasMany(ReceitaRecheio::class);
+    }
+
+    public function tamanhos(): HasMany
+    {
+        return $this->hasMany(ReceitaTamanho::class);
     }
 
     public function producoes(): HasMany
