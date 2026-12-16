@@ -65,6 +65,14 @@ class ReceitaForm
                         Toggle::make('ativa')
                             ->label('Ficha em uso')
                             ->default(true),
+
+                        CampoQuantidade::make('peso_unidade')
+                            ->label('Peso de cada unidade')
+                            ->suffix('g')
+                            ->maiorQueZero()
+                            ->required(fn (Get $get) => filled($get('tamanhos')))
+                            ->helperText('Opcional. Só é preciso para produzir em outros tamanhos (ex.: cookie de 60 g).')
+                            ->validationMessages(['required' => 'Informe o peso da unidade para usar outros tamanhos.']),
                     ]),
 
                 Section::make('Ingredientes')
@@ -177,6 +185,70 @@ class ReceitaForm
                                     ->required()
                                     ->suffix(fn (Get $get) => Insumo::find($get('insumo_id'))?->unidade_base->sufixo())
                                     ->columnSpan(['default' => 1, 'md' => 1, 'xl' => 3])
+                                    ->validationMessages(['required' => 'Informe quanto recheio vai em cada unidade.']),
+                            ]),
+                    ]),
+
+                Section::make('Outros tamanhos')
+                    ->description('Opcional. A mesma massa pode virar unidades de outro peso (ex.: Cookie 30 g), cada uma como outro produto. O custo da massa é dividido pelo peso. Quantos de cada você escolhe na hora de produzir.')
+                    ->collapsible()
+                    ->schema([
+                        Repeater::make('tamanhos')
+                            ->relationship()
+                            ->hiddenLabel()
+                            ->columns(['default' => 1, 'md' => 2, 'xl' => 12])
+                            ->defaultItems(0)
+                            ->addActionLabel('Adicionar tamanho')
+                            ->itemLabel(fn (array $state) => Produto::find($state['produto_id'] ?? null)?->nome)
+                            ->schema([
+                                Select::make('produto_id')
+                                    ->label('Sai como')
+                                    ->relationship('produto', 'nome')
+                                    ->searchable()
+                                    ->preload()
+                                    ->required()
+                                    ->distinct()
+                                    ->rules([
+                                        fn (Get $get): Closure => function (string $attribute, mixed $value, Closure $fail) use ($get) {
+                                            if ((string) $value === (string) $get('../../produto_id')) {
+                                                $fail('O tamanho precisa ser outro produto, não o da ficha.');
+                                            }
+                                        },
+                                    ])
+                                    ->columnSpan(['default' => 1, 'md' => 2, 'xl' => 4])
+                                    ->validationMessages([
+                                        'required' => 'Escolha o produto deste tamanho.',
+                                        'distinct' => 'Este produto já está nos tamanhos.',
+                                    ])
+                                    ->createOptionForm([
+                                        TextInput::make('nome')->label('Nome')->required()->maxLength(255),
+                                        CampoDinheiro::make('preco_venda')
+                                            ->label('Preço de venda')->maiorQueZero()->required(),
+                                    ]),
+
+                                CampoQuantidade::make('peso')
+                                    ->label('Peso da unidade')
+                                    ->suffix('g')
+                                    ->maiorQueZero()
+                                    ->required()
+                                    ->columnSpan(['default' => 1, 'md' => 1, 'xl' => 2])
+                                    ->validationMessages(['required' => 'Informe o peso deste tamanho.']),
+
+                                Select::make('insumo_id')
+                                    ->label('Recheio (opcional)')
+                                    ->relationship('insumo', 'nome')
+                                    ->searchable()
+                                    ->preload()
+                                    ->live()
+                                    ->columnSpan(['default' => 1, 'md' => 1, 'xl' => 3]),
+
+                                CampoQuantidade::make('quantidade_recheio')
+                                    ->label('Recheio por unidade')
+                                    ->maiorQueZero()
+                                    ->required(fn (Get $get) => filled($get('insumo_id')))
+                                    ->visible(fn (Get $get) => filled($get('insumo_id')))
+                                    ->suffix(fn (Get $get) => Insumo::find($get('insumo_id'))?->unidade_base->sufixo())
+                                    ->columnSpan(['default' => 1, 'md' => 2, 'xl' => 3])
                                     ->validationMessages(['required' => 'Informe quanto recheio vai em cada unidade.']),
                             ]),
                     ]),

@@ -8,6 +8,7 @@ use App\Models\Producao;
 use App\Models\Produto;
 use App\Models\Receita;
 use App\Support\Decimal;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
@@ -17,15 +18,21 @@ use InvalidArgumentException;
  * É aqui que o custo do brownie aparece. Ele nunca é digitado: sai da soma
  * dos insumos baixados, pelo custo médio do momento da fornada.
  *
- * Parte da fornada pode levar recheio (ex.: 7 com Nutella) e sair como outro
- * produto. Cada unidade leva a mesma fatia da massa; a recheada soma o recheio.
+ * Parte da fornada pode sair como outro produto:
+ *  - recheio (ex.: 7 com Nutella): mesma fatia de massa + o recheio;
+ *  - outro tamanho (ex.: cookie de 30 g): fatia de massa proporcional ao peso,
+ *    com recheio próprio se a ficha disser.
+ *
+ * O custo da massa é dividido pelo peso de massa de cada unidade produzida.
+ * Sem tamanhos, todas pesam igual e isso é o mesmo que dividir por unidade.
  */
 class ExecutarProducao
 {
     /**
      * @param  string  $multiplicador  0.5 = meia fornada, 3 = três fornadas.
      * @param  array<int, string|null>  $recheios  [receita_recheio_id => unidades recheadas].
-     *                                             O resto da fornada sai no produto da ficha.
+     * @param  array<int, string|null>  $tamanhos  [receita_tamanho_id => unidades desse tamanho].
+     *                                             O resto da massa sai no produto da ficha.
      */
     public function executar(
         Receita $receita,
@@ -33,113 +40,71 @@ class ExecutarProducao
         ?string $data = null,
         ?string $observacoes = null,
         array $recheios = [],
+        array $tamanhos = [],
     ): Producao {
-        $multiplicador = Decimal::quantidade($multiplicador);
+        $multiplicador = $this->validarMultiplicador($multiplicador);
+        $recheios = $this->normalizarUnidades($recheios, 'A quantidade recheada não pode ser negativa.');
+        $tamanhos = $this->normalizarUnidades($tamanhos, 'A quantidade de cada tamanho não pode ser negativa.');
 
-        if (! Decimal::positivo($multiplicador)) {
-            throw new InvalidArgumentException('O multiplicador da fornada precisa ser maior que zero.');
-        }
+        return DB::transaction(function () use ($receita, $multiplicador, $data, $observacoes, $recheios, $tamanhos) {
+            $receita = Receita::query()
+                ->with(['itens', 'recheios', 'tamanhos', 'produto'])
+                ->lockForUpdate()
+                ->findOrFail($receita->id);
 
-        $recheios = $this->normalizarRecheios($recheios);
+            // trava todo insumo envolvido antes de ler o custo médio
+            $ids = $receita->itens->pluck('insumo_id')
+                ->merge($receita->recheios->pluck('insumo_id'))
+                ->merge($receita->tamanhos->pluck('insumo_id'))
+                ->filter()->unique()->values();
 
-        return DB::transaction(function () use ($receita, $multiplicador, $data, $observacoes, $recheios) {
-            $receita = Receita::query()->with('itens')->lockForUpdate()->findOrFail($receita->id);
+            $insumos = Insumo::query()->whereKey($ids)->lockForUpdate()->get()->keyBy('id');
 
-            $quantidadeProduzida = Decimal::quantidade(
-                Decimal::mul($receita->rendimento, $multiplicador)
-            );
+            $plano = $this->planejar($receita, $multiplicador, $recheios, $tamanhos, $insumos);
 
-            $variacoes = $receita->recheios()->whereKey(array_keys($recheios))->get();
-
-            if ($variacoes->count() !== count($recheios)) {
-                throw new InvalidArgumentException('Recheio não pertence a esta ficha.');
+            // 1. baixa os insumos (estoque negativo é permitido de propósito:
+            //    eles usam a farinha antes de lançar a compra)
+            foreach ($plano['consumos'] as $consumo) {
+                $insumo = $consumo['insumo'];
+                $insumo->forceFill([
+                    'estoque_atual' => Decimal::quantidade(Decimal::sub($insumo->estoque_atual, $consumo['quantidade'])),
+                ])->save();
             }
 
-            $unidadesRecheadas = Decimal::somaLista($recheios);
-
-            if (Decimal::maior($unidadesRecheadas, $quantidadeProduzida)) {
-                throw new InvalidArgumentException(
-                    'A fornada rende '.Decimal::paraBrEnxuto($quantidadeProduzida)
-                    .' unidades; não dá para rechear '.Decimal::paraBrEnxuto($unidadesRecheadas).'.'
-                );
-            }
-
-            $custoMassa = '0';
-            $movimentacoesInsumo = [];
-
-            // 1. baixa cada insumo da massa e acumula o custo real da fornada
-            foreach ($receita->itens as $item) {
-                $mov = $this->baixarInsumo(
-                    $item->insumo_id,
-                    Decimal::quantidade(Decimal::mul($item->quantidade, $multiplicador)),
-                );
-                $movimentacoesInsumo[] = $mov;
-                $custoMassa = Decimal::soma($custoMassa, $mov['custo']);
-            }
-
-            $custoMassa = Decimal::dinheiro($custoMassa);
-            $custoTotal = $custoMassa;
-            $sobra = $quantidadeProduzida;
-            $massaRestante = $custoMassa;
-            $lotes = [];
-
-            // 2. cada recheio leva sua fatia da massa + o próprio recheio
-            foreach ($variacoes as $variacao) {
-                $unidades = $recheios[$variacao->id];
-
-                $mov = $this->baixarInsumo(
-                    $variacao->insumo_id,
-                    Decimal::quantidade(Decimal::mul($variacao->quantidade, $unidades)),
-                );
-                $movimentacoesInsumo[] = $mov;
-
-                $parteMassa = Decimal::div(Decimal::mul($custoMassa, $unidades), $quantidadeProduzida);
-                $massaRestante = Decimal::sub($massaRestante, $parteMassa);
-                $sobra = Decimal::sub($sobra, $unidades);
-                $custoTotal = Decimal::soma($custoTotal, $mov['custo']);
-
-                $lotes[] = [$variacao->produto_id, $unidades, Decimal::soma($parteMassa, $mov['custo'])];
-            }
-
-            // a sobra leva o resto da massa: a soma dos lotes fecha com o custo da fornada
-            if (Decimal::positivo($sobra)) {
-                $lotes[] = [$receita->produto_id, Decimal::quantidade($sobra), $massaRestante];
-            }
-
-            // 3. registra a produção
+            // 2. registra a produção
             $producao = Producao::create([
                 'receita_id' => $receita->id,
                 'data' => $data ?? now()->toDateString(),
                 'multiplicador' => $multiplicador,
-                'quantidade_produzida' => $quantidadeProduzida,
-                'custo_total' => Decimal::dinheiro($custoTotal),
+                'quantidade_produzida' => $plano['quantidade_produzida'],
+                'custo_total' => $plano['custo_total'],
                 'observacoes' => $observacoes,
             ]);
 
-            $nomeProduto = Produto::query()->whereKey($receita->produto_id)->value('nome');
+            $nomeProduto = $receita->produto?->nome;
 
-            // 4. movimentações de saída dos insumos
-            foreach ($movimentacoesInsumo as $mov) {
-                $mov['insumo']->movimentacoes()->create([
+            // 3. movimentações de saída dos insumos
+            foreach ($plano['consumos'] as $consumo) {
+                $consumo['insumo']->movimentacoes()->create([
                     'tipo' => TipoMovimentacao::Saida,
-                    'quantidade' => $mov['quantidade'],
-                    'custo_unitario' => Decimal::custo($mov['custo_unitario']),
+                    'quantidade' => $consumo['quantidade'],
+                    'custo_unitario' => Decimal::custo($consumo['insumo']->custo_medio),
                     'observacao' => 'Produção de '.$nomeProduto,
                     'origem_id' => $producao->id,
                     'origem_type' => Producao::class,
                 ]);
             }
 
-            // 5. entra cada lote no seu produto, misturando com o estoque anterior
-            foreach ($lotes as [$produtoId, $quantidade, $custoLote]) {
-                $produto = Produto::query()->lockForUpdate()->findOrFail($produtoId);
+            // 4. entra cada lote no seu produto, misturando com o estoque anterior
+            foreach ($plano['lotes'] as $lote) {
+                $produto = Produto::query()->lockForUpdate()->findOrFail($lote['produto_id']);
 
-                $this->misturarLoteNoProduto($produto, $quantidade, $custoLote);
+                $this->misturarLoteNoProduto($produto, $lote['quantidade'], $lote['custo']);
 
                 $produto->movimentacoes()->create([
                     'tipo' => TipoMovimentacao::Entrada,
-                    'quantidade' => $quantidade,
-                    'custo_unitario' => Decimal::custo(Decimal::div($custoLote, $quantidade)),
+                    'quantidade' => $lote['quantidade'],
+                    'custo_unitario' => Decimal::custo(Decimal::div($lote['custo'], $lote['quantidade'])),
                     'observacao' => 'Fornada '.$multiplicador.'x de '.$receita->nome_exibicao,
                     'origem_id' => $producao->id,
                     'origem_type' => Producao::class,
@@ -151,25 +116,201 @@ class ExecutarProducao
     }
 
     /**
-     * Estoque negativo é permitido de propósito: eles usam a farinha antes de
-     * lançar a compra, e travar isso mata o uso do sistema.
+     * O que a fornada vai consumir e render, com os custos médios de agora.
+     * Para a prévia na tela; não grava nada. Valores chegam como o serviço
+     * recebe (sem máscara).
      *
-     * @return array{insumo: Insumo, quantidade: string, custo_unitario: string, custo: string}
+     * @return array{
+     *     consumos: list<array{insumo: Insumo, quantidade: string, custo: string}>,
+     *     lotes: list<array{produto_id: int, nome: string, quantidade: string, custo: string}>,
+     *     quantidade_produzida: string, custo_total: string,
+     *     massa_total: string|null, massa_usada: string|null
+     * }
      */
-    private function baixarInsumo(int $insumoId, string $baixa): array
+    public function simular(Receita $receita, string $multiplicador = '1', array $recheios = [], array $tamanhos = [], bool $validarMassa = true): array
     {
-        $insumo = Insumo::query()->lockForUpdate()->findOrFail($insumoId);
+        $multiplicador = $this->validarMultiplicador($multiplicador);
+        $recheios = $this->normalizarUnidades($recheios, 'A quantidade recheada não pode ser negativa.');
+        $tamanhos = $this->normalizarUnidades($tamanhos, 'A quantidade de cada tamanho não pode ser negativa.');
 
-        $insumo->forceFill([
-            'estoque_atual' => Decimal::quantidade(Decimal::sub($insumo->estoque_atual, $baixa)),
-        ])->save();
+        $receita->loadMissing(['itens.insumo', 'recheios.insumo', 'recheios.produto', 'tamanhos.insumo', 'tamanhos.produto', 'produto']);
+
+        $insumos = $receita->itens->pluck('insumo')
+            ->merge($receita->recheios->pluck('insumo'))
+            ->merge($receita->tamanhos->pluck('insumo'))
+            ->filter()->keyBy('id');
+
+        return $this->planejar($receita, $multiplicador, $recheios, $tamanhos, $insumos, $validarMassa);
+    }
+
+    /**
+     * Monta a fornada sem gravar: consumos de insumo e lotes de produto com custo.
+     *
+     * Conta tudo em peso de massa. Recheio da ficha pesa como a unidade padrão.
+     * Sem tamanhos, cada unidade "pesa 1" e a sobra pode ser fracionada
+     * (meia fornada de 15 = 7,5), como sempre foi. Com tamanhos, a sobra vira
+     * unidades inteiras do produto da ficha e o farelo de massa que não fecha
+     * uma unidade é absorvido no custo do que saiu.
+     *
+     * @param  Collection<int, Insumo>  $insumos  por id
+     */
+    private function planejar(Receita $receita, string $multiplicador, array $recheios, array $tamanhos, Collection $insumos, bool $validarMassa = true): array
+    {
+        $fornada = Decimal::quantidade(Decimal::mul($receita->rendimento, $multiplicador));
+
+        $variacoesRecheio = $receita->recheios->whereIn('id', array_keys($recheios));
+        $variacoesTamanho = $receita->tamanhos->whereIn('id', array_keys($tamanhos));
+
+        if ($variacoesRecheio->count() !== count($recheios)) {
+            throw new InvalidArgumentException('Recheio não pertence a esta ficha.');
+        }
+
+        if ($variacoesTamanho->count() !== count($tamanhos)) {
+            throw new InvalidArgumentException('Tamanho não pertence a esta ficha.');
+        }
+
+        $usaTamanhos = $tamanhos !== [];
+        $pesoPadrao = '1';
+
+        if ($usaTamanhos) {
+            if (! $receita->peso_unidade || ! Decimal::positivo($receita->peso_unidade)) {
+                throw new InvalidArgumentException(
+                    'Informe na ficha o peso de cada unidade para produzir em outros tamanhos.'
+                );
+            }
+
+            $pesoPadrao = (string) $receita->peso_unidade;
+        }
+
+        $massaTotal = Decimal::mul($fornada, $pesoPadrao);
+        $massaUsada = '0';
+
+        foreach ($variacoesRecheio as $v) {
+            $massaUsada = Decimal::soma($massaUsada, Decimal::mul($recheios[$v->id], $pesoPadrao));
+        }
+
+        foreach ($variacoesTamanho as $v) {
+            $massaUsada = Decimal::soma($massaUsada, Decimal::mul($tamanhos[$v->id], $v->peso));
+        }
+
+        if ($validarMassa && Decimal::maior($massaUsada, $massaTotal)) {
+            throw new InvalidArgumentException($usaTamanhos
+                ? 'A fornada tem '.Decimal::paraBrEnxuto($massaTotal).' g de massa; as quantidades pedem '
+                    .Decimal::paraBrEnxuto($massaUsada).' g.'
+                : 'A fornada rende '.Decimal::paraBrEnxuto($fornada)
+                    .' unidades; não dá para rechear '.Decimal::paraBrEnxuto($massaUsada).'.'
+            );
+        }
+
+        $sobra = Decimal::div(Decimal::sub($massaTotal, $massaUsada), $pesoPadrao);
+
+        if (Decimal::negativo($sobra)) {
+            $sobra = '0'; // só acontece sem validar, no aviso de estoque
+        }
+
+        if ($usaTamanhos) {
+            $sobra = bcadd($sobra, '0', 0); // só unidade inteira; bcmath trunca
+        }
+
+        // 1. massa
+        $consumos = [];
+        $custoMassa = '0';
+
+        foreach ($receita->itens as $item) {
+            $consumo = $this->consumo($insumos, $item->insumo_id, Decimal::mul($item->quantidade, $multiplicador));
+            $consumos[] = $consumo;
+            $custoMassa = Decimal::soma($custoMassa, $consumo['custo']);
+        }
+
+        $custoMassa = Decimal::dinheiro($custoMassa);
+
+        // 2. lotes: [produto, unidades, peso de massa por unidade, custo do recheio]
+        $lotes = [];
+
+        foreach ($variacoesRecheio as $v) {
+            $unidades = $recheios[$v->id];
+            $consumo = $this->consumo($insumos, $v->insumo_id, Decimal::mul($v->quantidade, $unidades));
+            $consumos[] = $consumo;
+            $lotes[] = [$v->produto_id, $v->produto?->nome, $unidades, $pesoPadrao, $consumo['custo']];
+        }
+
+        foreach ($variacoesTamanho as $v) {
+            $unidades = $tamanhos[$v->id];
+            $custoRecheio = '0';
+
+            if ($v->temRecheio()) {
+                $consumo = $this->consumo($insumos, $v->insumo_id, Decimal::mul($v->quantidade_recheio, $unidades));
+                $consumos[] = $consumo;
+                $custoRecheio = $consumo['custo'];
+            }
+
+            $lotes[] = [$v->produto_id, $v->produto?->nome, $unidades, (string) $v->peso, $custoRecheio];
+        }
+
+        if (Decimal::positivo($sobra)) {
+            $lotes[] = [$receita->produto_id, $receita->produto?->nome, Decimal::quantidade($sobra), $pesoPadrao, '0'];
+        }
+
+        // 3. divide a massa pelo peso; o último lote leva o resto e a soma fecha
+        $massaProduzida = '0';
+
+        foreach ($lotes as [, , $unidades, $peso]) {
+            $massaProduzida = Decimal::soma($massaProduzida, Decimal::mul($unidades, $peso));
+        }
+
+        $resultado = [];
+        $massaRestante = $custoMassa;
+        $custoTotal = $custoMassa;
+        $ultimo = array_key_last($lotes);
+
+        foreach ($lotes as $i => [$produtoId, $nome, $unidades, $peso, $custoRecheio]) {
+            $parteMassa = $i === $ultimo
+                ? $massaRestante
+                : Decimal::div(Decimal::mul($custoMassa, Decimal::mul($unidades, $peso)), $massaProduzida);
+
+            $massaRestante = Decimal::sub($massaRestante, $parteMassa);
+            $custoTotal = Decimal::soma($custoTotal, $custoRecheio);
+
+            $resultado[] = [
+                'produto_id' => $produtoId,
+                'nome' => (string) $nome,
+                'quantidade' => Decimal::quantidade($unidades),
+                'custo' => Decimal::soma($parteMassa, $custoRecheio),
+            ];
+        }
+
+        return [
+            'consumos' => $consumos,
+            'lotes' => $resultado,
+            'quantidade_produzida' => Decimal::quantidade(Decimal::somaLista(array_column($resultado, 'quantidade'))),
+            'custo_total' => Decimal::dinheiro($custoTotal),
+            'massa_total' => $usaTamanhos ? Decimal::quantidade($massaTotal) : null,
+            'massa_usada' => $usaTamanhos ? Decimal::quantidade(Decimal::sub($massaTotal, Decimal::mul($sobra, $pesoPadrao))) : null,
+        ];
+    }
+
+    /** @return array{insumo: Insumo, quantidade: string, custo: string} */
+    private function consumo(Collection $insumos, int $insumoId, string $quantidade): array
+    {
+        $insumo = $insumos->get($insumoId) ?? Insumo::query()->findOrFail($insumoId);
+        $quantidade = Decimal::quantidade($quantidade);
 
         return [
             'insumo' => $insumo,
-            'quantidade' => $baixa,
-            'custo_unitario' => (string) $insumo->custo_medio,
-            'custo' => Decimal::mul($baixa, $insumo->custo_medio),
+            'quantidade' => $quantidade,
+            'custo' => Decimal::mul($quantidade, $insumo->custo_medio),
         ];
+    }
+
+    private function validarMultiplicador(string $multiplicador): string
+    {
+        $multiplicador = Decimal::quantidade($multiplicador);
+
+        if (! Decimal::positivo($multiplicador)) {
+            throw new InvalidArgumentException('O multiplicador da fornada precisa ser maior que zero.');
+        }
+
+        return $multiplicador;
     }
 
     /**
@@ -177,15 +318,15 @@ class ExecutarProducao
      *
      * @return array<int, string>
      */
-    private function normalizarRecheios(array $recheios): array
+    private function normalizarUnidades(array $unidadesPorId, string $mensagemNegativo): array
     {
         $limpos = [];
 
-        foreach ($recheios as $id => $unidades) {
+        foreach ($unidadesPorId as $id => $unidades) {
             $unidades = Decimal::quantidade($unidades ?: '0');
 
             if (Decimal::negativo($unidades)) {
-                throw new InvalidArgumentException('A quantidade recheada não pode ser negativa.');
+                throw new InvalidArgumentException($mensagemNegativo);
             }
 
             if (Decimal::positivo($unidades)) {
@@ -315,35 +456,29 @@ class ExecutarProducao
     }
 
     /**
-     * Insumos que ficariam negativos com esse multiplicador e esses recheios.
+     * Insumos que ficariam negativos com essa fornada.
      * Só para avisar na tela — a produção acontece de qualquer jeito.
      *
      * @param  array<int, string|null>  $recheios  [receita_recheio_id => unidades]
+     * @param  array<int, string|null>  $tamanhos  [receita_tamanho_id => unidades]
      * @return array<int, array{nome: string, falta: string, unidade: string}>
      */
-    public function insumosInsuficientes(Receita $receita, string $multiplicador = '1', array $recheios = []): array
+    public function insumosInsuficientes(Receita $receita, string $multiplicador = '1', array $recheios = [], array $tamanhos = []): array
     {
+        try {
+            // conta o consumo mesmo se as quantidades passarem da fornada:
+            // a produção recusa depois, mas o aviso de estoque já serve
+            $plano = $this->simular($receita, $multiplicador, $recheios, $tamanhos, validarMassa: false);
+        } catch (InvalidArgumentException) {
+            return [];
+        }
+
         // soma por insumo: a Nutella pode estar na massa e no recheio
         $necessarios = [];
 
-        foreach ($receita->itens as $item) {
-            $necessarios[$item->insumo_id] = [$item->insumo, Decimal::soma(
-                $necessarios[$item->insumo_id][1] ?? '0',
-                Decimal::mul($item->quantidade, $multiplicador),
-            )];
-        }
-
-        foreach ($receita->recheios as $recheio) {
-            $unidades = $recheios[$recheio->id] ?? null;
-
-            if (! $unidades || ! Decimal::positivo($unidades)) {
-                continue;
-            }
-
-            $necessarios[$recheio->insumo_id] = [$recheio->insumo, Decimal::soma(
-                $necessarios[$recheio->insumo_id][1] ?? '0',
-                Decimal::mul($recheio->quantidade, $unidades),
-            )];
+        foreach ($plano['consumos'] as $consumo) {
+            $id = $consumo['insumo']->id;
+            $necessarios[$id] = [$consumo['insumo'], Decimal::soma($necessarios[$id][1] ?? '0', $consumo['quantidade'])];
         }
 
         $faltando = [];

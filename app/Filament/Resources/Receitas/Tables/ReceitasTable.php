@@ -129,9 +129,23 @@ class ReceitasTable
                             ->live(onBlur: true)
                         )->all(),
 
-                        Text::make(fn (Get $get) => new HtmlString(
-                            self::previsao($record, (string) $get('multiplicador'), (array) ($get('recheios') ?? []))
-                        )),
+                        // um campo por tamanho da ficha (mesma massa, outro peso)
+                        ...$record->tamanhos->map(fn ($tamanho) => CampoQuantidade::make('tamanhos.'.$tamanho->id)
+                            ->label('Quantos '.$tamanho->produto->nome.' ('.Decimal::paraBrEnxuto($tamanho->peso).' g'
+                                .($tamanho->temRecheio() ? ', com '.$tamanho->insumo->nome : '').')')
+                            ->inteiro()
+                            ->naoNegativo()
+                            ->default('0')
+                            ->suffix('un')
+                            ->live(onBlur: true)
+                        )->all(),
+
+                        Text::make(fn (Get $get) => new HtmlString(self::previsao(
+                            $record,
+                            (string) $get('multiplicador'),
+                            (array) ($get('recheios') ?? []),
+                            (array) ($get('tamanhos') ?? []),
+                        ))),
 
                         DatePicker::make('data')
                             ->label('Data da produção')
@@ -149,9 +163,10 @@ class ReceitasTable
                     ->action(function (Receita $record, array $data, ExecutarProducao $servico) {
                         $multiplicador = (string) $data['multiplicador'];
                         $recheios = (array) ($data['recheios'] ?? []);
+                        $tamanhos = (array) ($data['tamanhos'] ?? []);
 
                         // avisa, mas não bloqueia: estoque negativo é aceitável aqui
-                        $faltando = $servico->insumosInsuficientes($record, $multiplicador, $recheios);
+                        $faltando = $servico->insumosInsuficientes($record, $multiplicador, $recheios, $tamanhos);
 
                         try {
                             $producao = $servico->executar(
@@ -160,6 +175,7 @@ class ReceitasTable
                                 $data['data'] ?? null,
                                 $data['observacoes'] ?? null,
                                 $recheios,
+                                $tamanhos,
                             );
                         } catch (InvalidArgumentException $e) {
                             Notification::make()->title('Produção não registrada')->body($e->getMessage())->danger()->send();
@@ -202,73 +218,65 @@ class ReceitasTable
             ->emptyStateIcon('heroicon-o-clipboard-document-list');
     }
 
-    /** Prévia do que a fornada vai consumir e custar, com os preços de hoje. */
-    private static function previsao(Receita $receita, string $multiplicador, array $recheios = []): string
+    /**
+     * Prévia do que a fornada vai consumir e render, com os preços de hoje.
+     * A conta é do serviço; aqui só vira HTML.
+     */
+    private static function previsao(Receita $receita, string $multiplicador, array $recheios = [], array $tamanhos = []): string
     {
-        // chega mascarado, vindo direto do campo
+        // chega mascarado, vindo direto dos campos
         $multiplicador = Decimal::deBr($multiplicador);
+        $deBr = fn (array $valores) => array_map(fn ($v) => Decimal::deBr($v ?: '0'), $valores);
 
         if (! Decimal::positivo($multiplicador)) {
             return '<span class="text-sm text-gray-500">Informe o multiplicador para ver a prévia.</span>';
         }
-        $linhas = [];
-        $custo = '0';
 
-        $linha = function ($insumo, string $necessario) use (&$linhas) {
+        try {
+            $plano = app(ExecutarProducao::class)->simular($receita, $multiplicador, $deBr($recheios), $deBr($tamanhos));
+        } catch (InvalidArgumentException $e) {
+            return '<p class="text-sm" style="color:#dc2626;font-weight:600">'.e($e->getMessage()).'</p>';
+        }
+
+        // soma por insumo: a Nutella pode estar na massa e no recheio
+        $porInsumo = [];
+
+        foreach ($plano['consumos'] as $consumo) {
+            $id = $consumo['insumo']->id;
+            $porInsumo[$id] = [$consumo['insumo'], Decimal::soma($porInsumo[$id][1] ?? '0', $consumo['quantidade'])];
+        }
+
+        $linhas = collect($porInsumo)->map(function ($par) {
+            [$insumo, $necessario] = $par;
             $sobra = Decimal::sub($insumo->estoque_atual, $necessario);
             $cor = Decimal::negativo($sobra) ? 'color:#dc2626;font-weight:600' : 'color:#6b7280';
 
-            $linhas[] = '<li style="'.$cor.'">'
+            return '<li style="'.$cor.'">'
                 .e($insumo->nome).': '
                 .Decimal::paraBr($necessario, 3).' '.$insumo->unidade_base->sufixo()
                 .' (sobra '.Decimal::paraBr($sobra, 3).')</li>';
-        };
+        })->implode('');
 
-        foreach ($receita->itens as $item) {
-            $necessario = Decimal::mul($item->quantidade, $multiplicador);
-            $custo = Decimal::soma($custo, Decimal::mul($necessario, $item->insumo->custo_medio));
-            $linha($item->insumo, $necessario);
-        }
-
-        $unidades = Decimal::mul($receita->rendimento, $multiplicador);
-        $custoMassaUn = Decimal::positivo($unidades) ? Decimal::div($custo, $unidades) : '0';
-        $sobraUnidades = $unidades;
-        $saidas = [];
-
-        foreach ($receita->recheios as $recheio) {
-            $qtd = Decimal::deBr($recheios[$recheio->id] ?? '0');
-
-            if (! Decimal::positivo($qtd)) {
-                continue;
-            }
-
-            $necessario = Decimal::mul($recheio->quantidade, $qtd);
-            $custoRecheioUn = Decimal::mul($recheio->quantidade, $recheio->insumo->custo_medio);
-            $custo = Decimal::soma($custo, Decimal::mul($necessario, $recheio->insumo->custo_medio));
-            $sobraUnidades = Decimal::sub($sobraUnidades, $qtd);
-            $linha($recheio->insumo, $necessario);
-
-            $saidas[] = [$qtd, $recheio->produto->nome, Decimal::soma($custoMassaUn, $custoRecheioUn)];
-        }
-
-        if (Decimal::negativo($sobraUnidades)) {
-            return '<p class="text-sm" style="color:#dc2626;font-weight:600">A fornada rende '
-                .Decimal::paraBrEnxuto($unidades).' unidades; os recheios passam disso.</p>';
-        }
-
-        if (Decimal::positivo($sobraUnidades)) {
-            array_unshift($saidas, [$sobraUnidades, $receita->produto?->nome ?? 'produto', $custoMassaUn]);
-        }
-
-        $rende = collect($saidas)
-            ->map(fn ($s) => '<li><strong>'.Decimal::paraBrEnxuto($s[0]).' '.e($s[1]).'</strong> a '
-                .'<strong>'.Decimal::paraReal($s[2]).'</strong> cada</li>')
+        $rende = collect($plano['lotes'])
+            ->map(fn ($l) => '<li><strong>'.Decimal::paraBrEnxuto($l['quantidade']).' '.e($l['nome']).'</strong> a '
+                .'<strong>'.Decimal::paraReal(Decimal::div($l['custo'], $l['quantidade'])).'</strong> cada</li>')
             ->implode('');
+
+        $massa = '';
+
+        if ($plano['massa_total'] !== null) {
+            $farelo = Decimal::sub($plano['massa_total'], $plano['massa_usada']);
+            $massa = '<p style="color:#6b7280;margin-bottom:.5rem">Massa: '
+                .Decimal::paraBrEnxuto($plano['massa_usada']).' g de '.Decimal::paraBrEnxuto($plano['massa_total']).' g'
+                .(Decimal::positivo($farelo) ? ' (sobram '.Decimal::paraBrEnxuto($farelo).' g, menos que uma unidade)' : '')
+                .'</p>';
+        }
 
         return '<div class="text-sm">'
             .'<p style="font-weight:600;margin-bottom:.25rem">Vai consumir</p>'
-            .'<ul style="margin:0 0 .5rem 1rem;list-style:disc">'.implode('', $linhas).'</ul>'
-            .'<p style="font-weight:600;margin-bottom:.25rem">Rende (total '.Decimal::paraReal($custo).')</p>'
+            .'<ul style="margin:0 0 .5rem 1rem;list-style:disc">'.$linhas.'</ul>'
+            .$massa
+            .'<p style="font-weight:600;margin-bottom:.25rem">Rende (total '.Decimal::paraReal($plano['custo_total']).')</p>'
             .'<ul style="margin:0 0 0 1rem;list-style:disc">'.$rende.'</ul>'
             .'</div>';
     }
