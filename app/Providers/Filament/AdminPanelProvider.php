@@ -57,6 +57,7 @@ class AdminPanelProvider extends PanelProvider
                 'warning' => Color::Orange,
             ])
             // conserta o cabeçalho de tabela empilhada no celular (ver a view)
+            ->renderHook(PanelsRenderHook::HEAD_END, fn () => view('filament.pwa'))
             ->renderHook(PanelsRenderHook::STYLES_AFTER, fn () => view('filament.correcoes-tabela'))
             ->maxContentWidth(Width::Full)
             ->sidebarCollapsibleOnDesktop()
