@@ -58,7 +58,9 @@ class AdminPanelProvider extends PanelProvider
             ])
             // conserta o cabeçalho de tabela empilhada no celular (ver a view)
             ->renderHook(PanelsRenderHook::HEAD_END, fn () => view('filament.pwa'))
+            ->renderHook(PanelsRenderHook::SIMPLE_PAGE_START, fn () => view('filament.logo-login'), scopes: \Filament\Auth\Pages\Login::class)
             ->renderHook(PanelsRenderHook::STYLES_AFTER, fn () => view('filament.correcoes-tabela'))
+            ->renderHook(PanelsRenderHook::STYLES_AFTER, fn () => view('filament.tema'))
             ->maxContentWidth(Width::Full)
             ->sidebarCollapsibleOnDesktop()
             ->navigationGroups([
