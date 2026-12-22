@@ -32,8 +32,9 @@ produção.
 
 - Encomenda é produzida **depois** do pedido. O custo do item é provisório até
   a entrega e fica congelado de vez ao marcar como entregue.
-- Faturamento e lucro contam só pedido **entregue**, na data de entrega
-  (venda avulsa: data do pedido).
+- Faturamento e lucro contam só pedido **entregue e pago**, na data de entrega
+  (venda avulsa: data do pedido, sempre paga). Encomenda não paga fica fora
+  inteira, inclusive o CMV; o sinal sozinho não conta.
 - Embalagem é por unidade: é insumo em `un` na ficha técnica, não despesa.
 - Gás, energia e demais indiretos são despesa do mês. Entram só no preço
   sugerido, nunca no custo unitário gravado.

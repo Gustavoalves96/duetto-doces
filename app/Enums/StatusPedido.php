@@ -61,7 +61,7 @@ enum StatusPedido: string implements HasColor, HasIcon, HasLabel
 
     /**
      * O pedido compromete produto (baixa estoque)? Orçamento ainda não é
-     * venda, cancelado nunca foi. Faturamento é outra regra: só entregue.
+     * venda, cancelado nunca foi. Faturamento é outra regra: só entregue e pago.
      */
     public function contabiliza(): bool
     {

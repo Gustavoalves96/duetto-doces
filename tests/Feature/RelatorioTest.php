@@ -205,6 +205,7 @@ it('conta a encomenda no mes da entrega, nao no do pedido', function () {
     // pedida no mês passado, entregue hoje
     vender($brownie, '10', [
         'tipo' => TipoPedido::Encomenda,
+        'pago' => true,
         'data' => $mesPassado->toDateString(),
         'data_entrega' => now()->toDateString(),
     ]);
@@ -220,6 +221,7 @@ it('nao conta encomenda que ainda nao foi entregue', function () {
 
     vender($brownie, '10', [
         'tipo' => TipoPedido::Encomenda,
+        'pago' => true,
         'status' => StatusPedido::Confirmado,
         'data_entrega' => now()->toDateString(),
     ]);
@@ -236,6 +238,7 @@ it('poe a encomenda no dia da entrega na serie diaria', function () {
 
     vender($brownie, '10', [
         'tipo' => TipoPedido::Encomenda,
+        'pago' => true,
         'data' => now()->subDays(5)->toDateString(),
         'data_entrega' => now()->subDays(2)->toDateString(),
     ]);
@@ -244,6 +247,35 @@ it('poe a encomenda no dia da entrega na serie diaria', function () {
 
     expect($serie[now()->subDays(2)->toDateString()])->toBe('80.00')
         ->and($serie[now()->subDays(5)->toDateString()])->toBe('0.00');
+});
+
+it('so conta a encomenda entregue depois de paga', function () {
+    $brownie = produtoCom('Brownie', '1.5000', '8.00');
+
+    // entregue, com sinal, mas o cliente ainda não quitou
+    $pedido = vender($brownie, '10', [
+        'tipo' => TipoPedido::Encomenda,
+        'data_entrega' => now()->toDateString(),
+        'sinal_pago' => '30.00',
+        'taxa_operadora' => '2.00',
+    ]);
+
+    $antes = $this->relatorio->resumo($this->de, $this->ate);
+
+    expect($antes['faturamento_bruto'])->toBe('0.00')
+        ->and($antes['taxas'])->toBe('0.00')
+        ->and($antes['cmv'])->toBe('0.00')
+        ->and($antes['lucro_liquido'])->toBe('0.00')
+        ->and($this->relatorio->margemPorProduto($this->de, $this->ate))->toBe([])
+        ->and($this->relatorio->faturamentoDiario($this->de, $this->ate)[now()->toDateString()])->toBe('0.00');
+
+    $pedido->update(['pago' => true]);
+
+    $depois = $this->relatorio->resumo($this->de, $this->ate);
+
+    // 80 − 2 de taxa − 15 de custo
+    expect($depois['faturamento_bruto'])->toBe('80.00')
+        ->and($depois['lucro_liquido'])->toBe('63.00');
 });
 
 it('rateia o desconto do pedido na margem por produto', function () {
