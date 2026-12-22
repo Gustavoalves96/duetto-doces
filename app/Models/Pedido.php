@@ -159,6 +159,14 @@ class Pedido extends Model
         );
     }
 
+    /** Mesma regra de estaPago(), para consulta. */
+    public function scopePagos(Builder $query): Builder
+    {
+        return $query->where(fn (Builder $q) => $q
+            ->where('tipo', TipoPedido::Avulsa->value)
+            ->orWhere('pago', true));
+    }
+
     /** O estoque de produto já foi baixado por este pedido? */
     public function jaBaixouEstoque(): bool
     {

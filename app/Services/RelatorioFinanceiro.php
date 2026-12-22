@@ -313,10 +313,11 @@ class RelatorioFinanceiro
     }
 
     /**
-     * Venda só conta depois de entregue, e na data da entrega: encomenda de
+     * Venda só conta depois de entregue e paga, na data da entrega: encomenda de
      * novembro entregue em dezembro é faturamento de dezembro. Venda avulsa
      * não tem data de entrega e usa a do pedido. Mesma regra de
-     * Pedido::dataFaturamento().
+     * Pedido::dataFaturamento(). Enquanto não é paga, a encomenda fica fora
+     * inteira: nem receita, nem taxa, nem CMV.
      */
     private function pedidosDoPeriodo(Carbon $de, Carbon $ate)
     {
@@ -325,6 +326,7 @@ class RelatorioFinanceiro
         return Pedido::query()
             ->with(['itens.produto'])
             ->where('status', StatusPedido::Entregue->value)
+            ->pagos()
             // whereDate compara só a parte da data: o cast 'date' do Laravel grava
             // '2026-09-10 00:00:00', e um whereBetween cru descartaria o último dia
             ->whereDate($competencia, '>=', $de->toDateString())
